@@ -2403,9 +2403,8 @@ function init() {
       attackAnim: 0,
       skillCd: 0,
       skillMaxCd: def.skill ? def.skill.cd : 0,
-      buffTimer: 0,
-      buffAtkMult: 1,
-      buffSpdMult: 1,
+      selfBuff: { timer: 0, atk: 1, spd: 1 },
+      partyBuff: { timer: 0, atk: 1 },
     });
   }
 
@@ -2479,27 +2478,79 @@ function updateAllyInfo() {
   document.getElementById('info-speed').textContent = a.speed.toFixed(2) + 's';
   document.getElementById('info-xp').textContent = alv >= LEVEL_MAX ? 'MAX' : axp + '/' + nextXP;
 
-  // スキルボタン更新
-  const skillSec = document.getElementById('skill-section');
-  const def = ALLY_DEFS[a.type];
-  if (def.skill) {
-    const sk = def.skill;
-    const allyIdx = allies.indexOf(a);
-    const onCd = a.skillCd > 0;
-    const cdPct = onCd ? (1 - a.skillCd / a.skillMaxCd) * 100 : 100;
-    const cdText = onCd ? ` (${Math.ceil(a.skillCd)}s)` : '';
-    const buffHtml = a.buffTimer > 0 ? `<div class="buff-indicator">✨ 強化中 ${Math.ceil(a.buffTimer)}s</div>` : '';
-    skillSec.innerHTML = `
-      <button class="skill-btn ${onCd ? 'on-cooldown' : ''}" onclick="useSkill(${allyIdx})" ${onCd ? 'disabled' : ''}>
-        ⚡ ${sk.name}${cdText}
+  updateSkillButton(a);
+}
+
+// スキルボタンは味方が変わった時だけ生成し、以降は中身だけ更新する
+// （毎フレーム作り直すと、押下中に要素が消えてクリックが成立しない）
+let skillButtonAlly = null;
+function updateSkillButton(a) {
+  const sec = document.getElementById('skill-section');
+  const sk = ALLY_DEFS[a.type].skill;
+  if (skillButtonAlly !== a) {
+    skillButtonAlly = a;
+    sec.innerHTML = sk ? `
+      <button class="skill-btn">
+        <span class="skill-label"></span>
         <div class="skill-btn-desc">${sk.desc} (CD: ${sk.cd}s)</div>
-        <div class="skill-cd-bar" style="width:${cdPct}%"></div>
+        <div class="skill-cd-bar"></div>
       </button>
-      ${buffHtml}
-    `;
-  } else {
-    skillSec.innerHTML = '';
+      <div class="buff-indicator"></div>
+    ` : '';
+    if (sk) sec.querySelector('.skill-btn').onclick = () => useSkill(allies.indexOf(a));
   }
+  if (!sk) return;
+  const onCd = a.skillCd > 0;
+  const blocked = onCd ? '' : getSkillBlockReason(a, sk);
+  const btn = sec.querySelector('.skill-btn');
+  btn.classList.toggle('on-cooldown', onCd || !!blocked);
+  const note = onCd ? ` (${Math.ceil(a.skillCd)}s)` : blocked ? ` (${blocked})` : '';
+  const label = `⚡ ${sk.name}${note}`;
+  const labelEl = sec.querySelector('.skill-label');
+  if (labelEl.textContent !== label) labelEl.textContent = label;
+  sec.querySelector('.skill-cd-bar').style.width = (onCd ? (1 - a.skillCd / a.skillMaxCd) * 100 : 100) + '%';
+  const buffEl = sec.querySelector('.buff-indicator');
+  const buffLeft = Math.max(a.selfBuff.timer, a.partyBuff.timer);
+  buffEl.style.display = buffLeft > 0 ? 'inline-block' : 'none';
+  buffEl.textContent = `✨ 強化中 ${Math.ceil(buffLeft)}s`;
+}
+
+// 今使っても無駄になる場合はその理由を返す（使えるなら空文字）
+function getSkillBlockReason(a, sk) {
+  const alive = enemies.filter(e => e.alive);
+  switch (sk.type) {
+    case 'aoe_self':
+      return alive.some(e => Math.hypot(e.x - a.x, e.y - a.y) <= sk.radius) ? '' : '範囲内に敵なし';
+    case 'line_atk':
+      return alive.some(e => e.x < a.x) ? '' : '前方に敵なし';
+    case 'aoe_area':
+    case 'snipe':
+      return alive.length > 0 ? '' : '敵なし';
+    case 'heal_core':
+      return core.hp < core.maxHp ? '' : 'コアHP満タン';
+    case 'heal_core_slow':
+      return core.hp < core.maxHp || alive.length > 0 ? '' : 'コアHP満タン';
+  }
+  return '';
+}
+
+// 自己バフと全体バフは別枠で持ち、重なった時は掛け合わせる
+function applyBuffs(a) {
+  a.damage = a.baseDamage * a.selfBuff.atk * a.partyBuff.atk;
+  a.speed = a.baseSpeed * a.selfBuff.spd;
+}
+
+// 効果中のより強いスローは、弱いスローで上書きしない
+function applySlow(e, amount, dur) {
+  if (e.slowTimer > 0 && e._slowAmount > amount) return;
+  e.slowTimer = e._slowAmount === amount ? Math.max(e.slowTimer, dur) : dur;
+  e._slowAmount = amount;
+}
+
+// 直線攻撃: (dx,dy)方向の帯の中にいるか
+function isInBeam(a, e, dx, dy, halfW) {
+  const ex = e.x - a.x, ey = e.y - a.y;
+  return ex * dx + ey * dy > 0 && Math.abs(ex * dy - ey * dx) <= halfW;
 }
 
 let skillEffects = [];
@@ -2510,6 +2561,7 @@ function useSkill(allyIdx) {
   const def = ALLY_DEFS[a.type];
   if (!def.skill) return;
   const sk = def.skill;
+  if (getSkillBlockReason(a, sk)) return;
   a.skillCd = sk.cd;
 
   switch (sk.type) {
@@ -2573,8 +2625,7 @@ function useSkill(allyIdx) {
       updateHUD();
       for (const e of enemies) {
         if (!e.alive) continue;
-        e.slowTimer = sk.slowDur;
-        e._slowAmount = sk.slowAmt;
+        applySlow(e, sk.slowAmt, sk.slowDur);
       }
       skillEffects.push({ type: 'heal', x: CORE_X, y: CORE_Y, timer: 1.0, maxTimer: 1.0 });
       skillEffects.push({ type: 'slow_wave', timer: 0.8, maxTimer: 0.8 });
@@ -2583,11 +2634,8 @@ function useSkill(allyIdx) {
     case 'buff_self': {
       // 自分を強化
       playSE('buff');
-      a.buffTimer = sk.dur;
-      a.buffAtkMult = sk.atkMult;
-      a.buffSpdMult = sk.spdMult;
-      a.damage = a.baseDamage * sk.atkMult;
-      a.speed = a.baseSpeed * sk.spdMult;
+      a.selfBuff = { timer: sk.dur, atk: sk.atkMult, spd: sk.spdMult };
+      applyBuffs(a);
       skillEffects.push({ type: 'buff', x: a.x, y: a.y, timer: 0.6, maxTimer: 0.6, color: '#ffdd00' });
       break;
     }
@@ -2595,10 +2643,8 @@ function useSkill(allyIdx) {
       // 全味方の攻撃力UP
       playSE('buff');
       for (const ally of allies) {
-        ally.buffTimer = sk.dur;
-        ally.buffAtkMult = sk.atkMult;
-        ally.buffSpdMult = 1;
-        ally.damage = ally.baseDamage * sk.atkMult;
+        ally.partyBuff = { timer: sk.dur, atk: sk.atkMult };
+        applyBuffs(ally);
         skillEffects.push({ type: 'buff', x: ally.x, y: ally.y, timer: 0.6, maxTimer: 0.6, color: '#ff88cc' });
       }
       break;
@@ -2607,34 +2653,36 @@ function useSkill(allyIdx) {
       // 全味方強化 + 全敵スロー
       playSE('buff');
       for (const ally of allies) {
-        ally.buffTimer = sk.dur;
-        ally.buffAtkMult = sk.atkMult;
-        ally.buffSpdMult = 1;
-        ally.damage = ally.baseDamage * sk.atkMult;
+        ally.partyBuff = { timer: sk.dur, atk: sk.atkMult };
+        applyBuffs(ally);
         skillEffects.push({ type: 'buff', x: ally.x, y: ally.y, timer: 0.6, maxTimer: 0.6, color: '#ff88cc' });
       }
       for (const e of enemies) {
         if (!e.alive) continue;
-        e.slowTimer = sk.slowDur;
-        e._slowAmount = sk.slowAmt;
+        applySlow(e, sk.slowAmt, sk.slowDur);
       }
       skillEffects.push({ type: 'slow_wave', timer: 0.8, maxTimer: 0.8 });
       break;
     }
     case 'line_atk': {
-      // 前方直線ダメージ
+      // 最も多くの敵を貫ける方向へ直線ダメージ
       playSE('skill');
       const dmg = a.baseDamage * sk.mult;
       const halfW = sk.width / 2;
-      for (const e of enemies) {
-        if (!e.alive) continue;
-        // 前方（左方向）の敵で、Y座標がwidth内のもの
-        if (e.x < a.x && Math.abs(e.y - a.y) < halfW) {
-          dealDamage(e, dmg);
-          for (let i = 0; i < 4; i++) particles.push(createParticle(e.x, e.y, a.color));
-        }
+      let dirX = -1, dirY = 0, bestHits = 0;
+      for (const t of enemies) {
+        if (!t.alive || t.x >= a.x) continue;
+        const len = Math.hypot(t.x - a.x, t.y - a.y);
+        const dx = (t.x - a.x) / len, dy = (t.y - a.y) / len;
+        const hits = enemies.filter(e => e.alive && isInBeam(a, e, dx, dy, halfW)).length;
+        if (hits > bestHits) { bestHits = hits; dirX = dx; dirY = dy; }
       }
-      skillEffects.push({ type: 'line', x: a.x, y: a.y, width: sk.width, color: a.color, timer: 0.5, maxTimer: 0.5 });
+      for (const e of enemies) {
+        if (!e.alive || !isInBeam(a, e, dirX, dirY, halfW)) continue;
+        dealDamage(e, dmg);
+        for (let i = 0; i < 4; i++) particles.push(createParticle(e.x, e.y, a.color));
+      }
+      skillEffects.push({ type: 'line', x: a.x, y: a.y, angle: Math.atan2(dirY, dirX), width: sk.width, color: a.color, timer: 0.5, maxTimer: 0.5 });
       break;
     }
     case 'snipe': {
@@ -2947,15 +2995,15 @@ function update(dt) {
   // 味方スキルクールダウン & バフ管理
   for (const a of allies) {
     if (a.skillCd > 0) a.skillCd = Math.max(0, a.skillCd - dt);
-    if (a.buffTimer > 0) {
-      a.buffTimer -= dt;
-      if (a.buffTimer <= 0) {
-        a.buffTimer = 0;
-        a.damage = a.baseDamage;
-        a.speed = a.baseSpeed;
-        a.buffAtkMult = 1;
-        a.buffSpdMult = 1;
-      }
+    if (a.selfBuff.timer > 0) {
+      a.selfBuff.timer -= dt;
+      if (a.selfBuff.timer <= 0) a.selfBuff = { timer: 0, atk: 1, spd: 1 };
+      applyBuffs(a);
+    }
+    if (a.partyBuff.timer > 0) {
+      a.partyBuff.timer -= dt;
+      if (a.partyBuff.timer <= 0) a.partyBuff = { timer: 0, atk: 1 };
+      applyBuffs(a);
     }
   }
 
@@ -3027,8 +3075,7 @@ function update(dt) {
           if (sd <= p.splash) {
             dealDamage(e, p.damage * (1 - sd / p.splash * 0.5));
             if (p.slow > 0) {
-              e.slowTimer = 1.5;
-              e._slowAmount = p.slow;
+              applySlow(e, p.slow, 1.5);
             }
           }
         }
@@ -3039,8 +3086,7 @@ function update(dt) {
         if (p.target && p.target.alive) {
           dealDamage(p.target, p.damage);
           if (p.slow > 0) {
-            p.target.slowTimer = 1.5;
-            p.target._slowAmount = p.slow;
+            applySlow(p.target, p.slow, 1.5);
           }
         }
         for (let i = 0; i < 4; i++) {
@@ -3336,7 +3382,7 @@ function render() {
     drawAllyCharacter(drawX, a.y, a.type, a.color, a.attackAnim > 0);
 
     // バフ中のオーラ
-    if (a.buffTimer > 0) {
+    if (a.selfBuff.timer > 0 || a.partyBuff.timer > 0) {
       const pulse = 0.4 + Math.sin(Date.now() * 0.008) * 0.2;
       ctx.beginPath();
       ctx.arc(drawX, a.y, 24, 0, Math.PI * 2);
@@ -3465,12 +3511,11 @@ function render() {
     }
 
     if (ef.type === 'line') {
+      ctx.save();
+      ctx.translate(ef.x, ef.y);
+      ctx.rotate(ef.angle);
       ctx.beginPath();
-      ctx.moveTo(ef.x, ef.y - ef.width / 2);
-      ctx.lineTo(0, ef.y - ef.width / 2);
-      ctx.lineTo(0, ef.y + ef.width / 2);
-      ctx.lineTo(ef.x, ef.y + ef.width / 2);
-      ctx.closePath();
+      ctx.rect(0, -ef.width / 2, CANVAS_W + CANVAS_H, ef.width);
       const hex = ef.color;
       const rr = parseInt(hex.slice(1,3),16), gg = parseInt(hex.slice(3,5),16), bb = parseInt(hex.slice(5,7),16);
       ctx.fillStyle = `rgba(${rr},${gg},${bb},0.25)`;
@@ -3478,7 +3523,7 @@ function render() {
       ctx.strokeStyle = ef.color;
       ctx.lineWidth = 2;
       ctx.stroke();
-      ctx.lineWidth = 1;
+      ctx.restore();
     }
 
     if (ef.type === 'snipe_line') {
@@ -4819,6 +4864,6 @@ function updateSaveInfo() {
   el.textContent = text;
 }
 </script>
-<div id="version-label">v0.17.0</div>
+<div id="version-label">v0.17.1</div>
 </body>
 </html>
